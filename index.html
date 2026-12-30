@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d3a40">
+<title>Toshita</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Alegreya+Sans:wght@400;700&family=Yeseva+One&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d3a40; }
+  body { font: 400 19px/1.45 "Alegreya Sans", "Trebuchet MS", sans-serif; color: #fbe6c2; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: pointer; }
+
+  /* The canvas draws into #nameSlot and #picSlot, so CSS controls the layout */
+  main {
+    position: relative; height: 100vh; height: 100dvh; pointer-events: none;
+    display: grid; grid-template-columns: 5fr 7fr; grid-template-rows: 1fr auto auto 1fr;
+    column-gap: clamp(24px, 4vw, 72px); padding: clamp(16px, 3vw, 48px);
+  }
+  h1 { margin: 0; grid-column: 1; grid-row: 2; height: clamp(60px, 11vw, 190px); }
+  h1 span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #picSlot { grid-column: 2; grid-row: 1 / -1; display: grid; place-content: center; text-align: center; min-height: 0; }
+  .panel { grid-column: 1; grid-row: 3; padding-top: 14px; }
+  .panel p { margin: 0 0 22px; max-width: 30ch; font-size: clamp(18px, 1.6vw, 23px); text-shadow: 0 1px 4px #062328; }
+  #count { color: #ffc24f; font-weight: 700; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; pointer-events: auto; width: fit-content; }
+
+  button {
+    font: 700 18px/1 "Alegreya Sans", "Trebuchet MS", sans-serif; cursor: pointer;
+    padding: 14px 22px; border-radius: 4px; border: 2px solid #ffc24f;
+    background: #ffc24f; color: #0a2c31; transition: background .2s, color .2s, transform .1s;
+  }
+  button:hover { background: #ffd98c; }
+  button:active { transform: translateY(2px); }
+  #wave { background: #0a2c31; color: #ffc24f; }
+  #wave:hover { background: #17545a; }
+  :focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  .size { display: flex; align-items: center; gap: 10px; flex-basis: 100%; }
+  input[type=range] { accent-color: #ff8a5c; width: 170px; }
+
+  @media (max-aspect-ratio: 1/1) {
+    main { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; row-gap: 12px; }
+    h1 { grid-row: 1; height: clamp(60px, 21vw, 170px); }
+    #picSlot { grid-column: 1; grid-row: 2; }
+    .panel { grid-row: 3; padding-top: 0; text-align: center; }
+    .panel p { margin: 0 auto 14px; font-size: 18px; }
+    .controls { justify-content: center; margin: 0 auto; }
+    .size { justify-content: center; }
+  }
+  @media (max-height: 480px) and (min-aspect-ratio: 1/1) {
+    .panel p { margin-bottom: 10px; }
+    button { padding: 10px 16px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c" aria-hidden="true"></canvas>
+
+<main>
+  <h1 id="nameSlot"><span>Toshita</span></h1>
+  <div id="picSlot" role="img" aria-label="Mosaic portrait of Toshita, smiling, with long dark hair"></div>
+  <div class="panel" id="panel">
+    <p>A portrait in <span id="count">many</span> little pieces. Touch it and watch them move.</p>
+    <div class="controls">
+      <button id="shatter" type="button">Shatter</button>
+      <button id="wave" type="button">Flip wave</button>
+      <label class="size">Tile size <input id="size" type="range" min="14" max="60" value="28"></label>
+    </div>
+  </div>
+</main>
+
+<script>
+const IMAGE = "image.jpeg";
+const NAME = "TOSHITA";
+
+const $ = id => document.getElementById(id);
+const canvas = $("c"), ctx = canvas.getContext("2d");
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = list => list[Math.floor(Math.random() * list.length)];
+const BACKS = ["#ffc24f", "#ff8a5c", "#e4573d", "#fbe6c2", "#2f9c95", "#f3a13b", "#17696b"];
+const FRAME = ["#ffc24f", "#e4573d", "#fbe6c2", "#2f9c95"];
+
+let W, H, dpr, floorY, bed, wall, tiles = [], broken = false, clock = 0;
+const pointer = { x: 0, y: 0, on: false };
+const photo = new Image();
+const snap = v => Math.round(v * dpr) / dpr;
+
+function makeCanvas(w, h) {
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(w));
+  c.height = Math.max(1, Math.round(h));
+  return c;
+}
+
+/* ---------- 1. Voronoi cells ---------- */
+// Keep the part of the polygon that is closer to s than to n
+function clipCell(poly, s, n) {
+  const mx = (s.x + n.x) / 2, my = (s.y + n.y) / 2, nx = n.x - s.x, ny = n.y - s.y;
+  const side = p => (p.x - mx) * nx + (p.y - my) * ny;
+  const out = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length], da = side(a), db = side(b);
+    if (da <= 0) out.push(a);
+    if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+      const t = da / (da - db);
+      out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+  }
+  return out;
+}
+
+// Split a w by h rectangle into irregular stones
+function cells(w, h, size) {
+  const cols = Math.max(2, Math.round(w / size)), rows = Math.max(2, Math.round(h / size));
+  const cw = w / cols, ch = h / rows, sites = [], out = [];
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++)
+    sites.push({ x: snap((c + .5 + rand(-.38, .38)) * cw), y: snap((r + .5 + rand(-.38, .38)) * ch) });
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    const s = sites[r * cols + c];
+    let poly = [{ x: 0, y: 0 }, { x: w, y: 0 }, { x: w, y: h }, { x: 0, y: h }];
+    for (let j = Math.max(0, r - 2); j <= Math.min(rows - 1, r + 2); j++)
+      for (let i = Math.max(0, c - 2); i <= Math.min(cols - 1, c + 2); i++)
+        if (i !== c || j !== r) poly = clipCell(poly, s, sites[j * cols + i]);
+    if (poly.length < 3) continue;
+    const path = new Path2D();
+    poly.forEach((p, i) => path[i ? "lineTo" : "moveTo"](p.x - s.x, p.y - s.y));
+    path.closePath();
+    out.push({ s, poly, path });
+  }
+  return out;
+}
+
+/* ---------- 2. Making the moving tiles ---------- */
+// A copy of a tile's shape in one flat colour
+function tint(sprite, colour) {
+  const c = makeCanvas(sprite.width, sprite.height), g = c.getContext("2d");
+  g.drawImage(sprite, 0, 0);
+  g.globalCompositeOperation = "source-in";
+  g.fillStyle = colour;
+  g.fillRect(0, 0, c.width, c.height);
+  return c;
+}
+
+function addTiles(pic, box, size, isName, intro) {
+  // Only the lettering is read back, to skip the empty space around it
+  const data = isName ? pic.getContext("2d").getImageData(0, 0, pic.width, pic.height).data : null;
+  let made = 0;
+
+  for (const { s, poly, path } of cells(box.w, box.h, size)) {
+    const xs = poly.map(p => p.x), ys = poly.map(p => p.y);
+    const x0 = Math.floor(Math.min(...xs) * dpr), x1 = Math.ceil(Math.max(...xs) * dpr);
+    const y0 = Math.floor(Math.min(...ys) * dpr), y1 = Math.ceil(Math.max(...ys) * dpr);
+
+    if (data) {
+      let ink = false;
+      for (let y = y0; y < Math.min(y1, pic.height) && !ink; y++)
+        for (let x = x0; x < Math.min(x1, pic.width); x++)
+          if (data[(y * pic.width + x) * 4 + 3] > 40) { ink = true; break; }
+      if (!ink) continue;
+    }
+
+    const sprite = makeCanvas(x1 - x0, y1 - y0), g = sprite.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, s.x * dpr - x0, s.y * dpr - y0);
+    g.save();
+    g.clip(path);
+    g.drawImage(pic, -s.x, -s.y, box.w, box.h);
+    g.restore();
+    if (isName) {
+      g.globalCompositeOperation = "source-atop";     // each stone gets its own shade
+      g.globalAlpha = rand(0, .24);
+      g.fillStyle = Math.random() < .5 ? "#fff3d0" : "#8e2d1c";
+      g.fill(path);
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = "destination-out"; // cut the grout lines
+      g.lineWidth = 1.5;
+      g.stroke(path);
+    }
+
+    const back = pick(BACKS);
+    const t = {
+      hx: box.x + s.x, hy: box.y + s.y, x: 0, y: 0, vx: 0, vy: 0, rot: 0, vr: 0,
+      lift: 0, wait: 0, fall: false, flip: -1, flipWait: -1, r: size * .4,
+      ox: x0 / dpr - s.x, oy: y0 / dpr - s.y, sw: sprite.width / dpr, sh: sprite.height / dpr,
+      sprite, path, back, shine: rand(.35, 1),
+      flat: isName ? { back: tint(sprite, back), light: tint(sprite, "#fff1cf"), dark: tint(sprite, "#04181b") } : null
+    };
+    t.x = t.hx; t.y = t.hy;
+    if (intro && !calm) {
+      const a = rand(0, Math.PI * 2), d = Math.max(W, H) * rand(.6, .9);
+      t.x = W / 2 + Math.cos(a) * d;
+      t.y = H / 2 + Math.sin(a) * d;
+      t.rot = rand(-5, 5);
+      t.wait = isName
+        ? 1.1 + s.x / box.w * 1.2 + rand(0, .25)      // the name arrives letter by letter
+        : Math.hypot(s.x - box.w / 2, s.y - box.h / 2) / Math.max(box.w, box.h) * 2 + rand(0, .3);
+    }
+    tiles.push(t);
+    made++;
+  }
+  return made;
+}
+
+function paintName(box) {
+  const c = makeCanvas(box.w * dpr, box.h * dpr);
+  const g = c.getContext("2d", { willReadFrequently: true });
+  const font = px => `${px}px "Yeseva One", Georgia, serif`;
+  g.scale(dpr, dpr);
+  g.font = font(100);
+  const m = g.measureText(NAME);
+  const left = m.actualBoundingBoxLeft, up = m.actualBoundingBoxAscent, down = m.actualBoundingBoxDescent;
+  const tw = left + m.actualBoundingBoxRight, th = up + down;
+  const k = Math.min((box.w - 4) / tw, (box.h - 4) / th);
+  g.font = font(100 * k);
+  const portrait = W <= H;
+  const x = (portrait ? (box.w - tw * k) / 2 : 2) + left * k;
+  const y = (box.h - th * k) / 2 + up * k;
+  const colour = g.createLinearGradient(0, 0, tw * k, th * k);
+  colour.addColorStop(0, "#ffcb5c");
+  colour.addColorStop(.55, "#ff9a55");
+  colour.addColorStop(1, "#f2694a");
+  g.fillStyle = colour;
+  g.fillText(NAME, x, y);
+  return { pic: c, size: Math.max(6, th * k * .125) };
+}
+
+/* ---------- 3. The wall and picture frame, painted once ---------- */
+function paintWall(q) {
+  wall = makeCanvas(W * dpr, H * dpr);
+  const g = wall.getContext("2d");
+  g.scale(dpr, dpr);
+  g.fillStyle = "#0a2f34";
+  g.fillRect(0, 0, W, H);
+  for (const { s, path } of cells(W, H, Math.max(54, Math.min(W, H) * .1))) {
+    g.save();
+    g.translate(s.x, s.y);
+    g.fillStyle = `hsl(${rand(182, 190)} ${rand(56, 66)}% ${rand(14.5, 18.5)}%)`;
+    g.fill(path);
+    g.strokeStyle = "#0a2f34"; g.lineWidth = 3; g.stroke(path);
+    g.restore();
+  }
+  const edge = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .3, W / 2, H / 2, Math.hypot(W, H) * .55);
+  edge.addColorStop(0, "rgba(3,20,23,0)");
+  edge.addColorStop(1, "rgba(3,20,23,.6)");
+  g.fillStyle = edge;
+  g.fillRect(0, 0, W, H);
+
+  // Frame: a dark backing with a border of small square tiles
+  const o = q + 5;
+  g.save();
+  g.shadowColor = "rgba(0,0,0,.55)"; g.shadowBlur = 40 * dpr; g.shadowOffsetY = 14 * dpr;
+  g.fillStyle = "#082328";
+  g.fillRect(bed.x - o, bed.y - o, bed.w + o * 2, bed.h + o * 2);
+  g.restore();
+  let n = 0;
+  const stone = (x, y, w, h) => {
+    g.fillStyle = FRAME[n++ % FRAME.length];
+    g.fillRect(x + 1, y + 1, w - 2, h - 2);
+    g.fillStyle = `rgba(0,0,0,${rand(0, .18)})`;
+    g.fillRect(x + 1, y + 1, w - 2, h - 2);
+  };
+  const L = bed.x - q - 2, T = bed.y - q - 2, FW = bed.w + q * 2 + 4, FH = bed.h + 4;
+  const nx = Math.round(FW / q), ny = Math.max(1, Math.round(FH / q)), sx = FW / nx, sy = FH / ny;
+  for (let i = 0; i < nx; i++) stone(L + i * sx, T, sx, q);
+  for (let i = 0; i < ny; i++) stone(L + FW - q, T + q + i * sy, q, sy);
+  for (let i = nx - 1; i >= 0; i--) stone(L + i * sx, T + q + FH, sx, q);
+  for (let i = ny - 1; i >= 0; i--) stone(L, T + q + i * sy, q, sy);
+}
+
+/* ---------- 4. Building the scene ---------- */
+function build(intro) {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  broken = false;
+  $("shatter").textContent = "Shatter";
+  tiles = [];
+
+  const slot = $("picSlot").getBoundingClientRect();
+  const q = Math.max(8, Math.min(16, slot.width / 50)), pad = q + 6;
+  const iw = photo.naturalWidth, ih = photo.naturalHeight;
+  const fit = Math.max(.02, Math.min((slot.width - pad * 2) / iw, (slot.height - pad * 2) / ih));
+  const w = snap(iw * fit), h = snap(ih * fit);
+  bed = { x: snap(slot.left + (slot.width - w) / 2), y: snap(slot.top + (slot.height - h) / 2), w, h };
+  floorY = W <= H ? $("panel").getBoundingClientRect().top : H;
+  paintWall(q);
+
+  const pic = makeCanvas(w * dpr, h * dpr), pg = pic.getContext("2d");
+  pg.imageSmoothingQuality = "high";
+  pg.drawImage(photo, 0, 0, pic.width, pic.height);
+  $("count").textContent = addTiles(pic, bed, +$("size").value, false, intro).toLocaleString("en");
+
+  const n = $("nameSlot").getBoundingClientRect();
+  const nameBox = { x: snap(n.left), y: snap(n.top), w: snap(n.width), h: snap(n.height) };
+  const name = paintName(nameBox);
+  addTiles(name.pic, nameBox, name.size, true, intro);
+}
+
+/* ---------- 5. Physics ---------- */
+function step(dt) {
+  const R = Math.max(70, bed.w * .12);
+  for (const t of tiles) {
+    if (t.flipWait >= 0 && (t.flipWait -= dt) < 0) t.flip = 0;
+    if (t.flip >= 0 && (t.flip += dt / .9) >= 1) t.flip = -1;
+
+    if (t.fall) {
+      t.vy += 1900 * dt;
+      t.x += t.vx * dt; t.y += t.vy * dt; t.rot += t.vr * dt;
+      if (t.y > floorY - t.r) {
+        t.y = floorY - t.r; t.vx *= .6; t.vr *= .5;
+        t.vy = Math.abs(t.vy) > 90 ? -t.vy * .35 : 0;
+      }
+      if (t.x < t.r || t.x > W - t.r) {
+        t.x = Math.min(W - t.r, Math.max(t.r, t.x));
+        t.vx *= -.5;
+      }
+      t.lift *= .9;
+      continue;
+    }
+    if (t.wait > 0) { t.wait -= dt; continue; }
+
+    // A spring pulls the tile home, and the pointer pushes it away
+    let ax = (t.hx - t.x) * 95, ay = (t.hy - t.y) * 95, near = 0;
+    if (pointer.on) {
+      const dx = t.hx - pointer.x, dy = t.hy - pointer.y, d = Math.hypot(dx, dy) || 1;
+      if (d < R) {
+        near = (1 - d / R) ** 2;
+        if (!calm) { ax += dx / d * near * 1500; ay += dy / d * near * 1500; }
+      }
+    }
+    t.vx += (ax - t.vx * 14) * dt;
+    t.vy += (ay - t.vy * 14) * dt;
+    t.vr += (-t.rot * 70 - t.vr * 13) * dt;
+    t.x += t.vx * dt; t.y += t.vy * dt; t.rot += t.vr * dt;
+    t.lift += (near - t.lift) * Math.min(1, dt * 10);
+  }
+}
+
+/* ---------- 6. Drawing ---------- */
+function drawTile(t) {
+  const turn = t.flip >= 0 ? Math.cos(t.flip * Math.PI * 2) : 1;
+  const s = 1 + t.lift * .3, sx = s * Math.max(.03, Math.abs(turn));
+  const cos = Math.cos(t.rot), sin = Math.sin(t.rot);
+  const place = (x, y) => ctx.setTransform(
+    dpr * cos * sx, dpr * sin * sx, -dpr * sin * s, dpr * cos * s, dpr * x, dpr * y);
+  const image = im => ctx.drawImage(im, t.ox, t.oy, t.sw, t.sh);
+  // Lettering uses its own shape, and portrait tiles use the whole stone
+  const flat = (kind, colour) => {
+    if (t.flat) image(t.flat[kind]);
+    else { ctx.fillStyle = colour; ctx.fill(t.path); }
+  };
+
+  if (t.lift > .04) {
+    place(t.x + t.lift * 9, t.y + t.lift * 13);
+    ctx.globalAlpha = .4; flat("dark", "#04181b"); ctx.globalAlpha = 1;
+  }
+  place(t.x, t.y);
+  if (turn < 0) flat("back", t.back); else image(t.sprite);
+
+  // A band of light crosses the wall, and tiles near the pointer glint
+  let light = t.lift * .22;
+  if (!calm) {
+    const band = (clock * 260) % ((W + H) * 1.8);
+    light += Math.max(0, 1 - Math.abs(t.x + t.y - band) / 110) * .34 * t.shine;
+  }
+  if (light > .01) {
+    ctx.globalAlpha = Math.min(.5, light); flat("light", "#fff1cf"); ctx.globalAlpha = 1;
+  }
+}
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(wall, 0, 0);
+  if (pointer.on) {   // warm lamplight on the wall
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const lamp = ctx.createRadialGradient(pointer.x, pointer.y, 0, pointer.x, pointer.y, 300);
+    lamp.addColorStop(0, "rgba(255,194,79,.2)");
+    lamp.addColorStop(1, "rgba(255,194,79,0)");
+    ctx.fillStyle = lamp;
+    ctx.fillRect(pointer.x - 300, pointer.y - 300, 600, 600);
+  }
+  const raised = [];
+  for (const t of tiles) (t.lift > .04 || t.flip >= 0) ? raised.push(t) : drawTile(t);
+  raised.sort((a, b) => a.lift - b.lift).forEach(drawTile);
+}
+
+let last = 0;
+function frame(now) {
+  const dt = Math.min(.033, Math.max(0, (now - last) / 1000));
+  last = now; clock += dt;
+  step(dt); draw();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- 7. Interaction ---------- */
+function wave(x, y) {
+  for (const t of tiles)
+    if (!t.fall && t.flip < 0) t.flipWait = Math.hypot(t.hx - x, t.hy - y) / 750;
+}
+
+function toggleShatter() {
+  broken = !broken;
+  $("shatter").textContent = broken ? "Rebuild" : "Shatter";
+  const cx = bed.x + bed.w / 2, cy = bed.y + bed.h / 2;
+  for (const t of tiles) {
+    if (broken) {
+      const dx = t.x - cx, dy = t.y - cy, d = Math.hypot(dx, dy) || 1, p = rand(150, 620);
+      t.fall = true; t.wait = 0;
+      t.vx = dx / d * p; t.vy = dy / d * p - 260; t.vr = rand(-9, 9);
+    } else {
+      t.fall = false; t.vx = t.vy = t.vr = 0;
+      t.rot = Math.atan2(Math.sin(t.rot), Math.cos(t.rot));
+      t.wait = calm ? 0 : Math.max(0, bed.y + bed.h - t.hy) / bed.h * 1.3 + rand(0, .25);
+    }
+  }
+}
+
+function start() {
+  build(true);
+
+  const track = e => { pointer.x = e.clientX; pointer.y = e.clientY; pointer.on = true; };
+  canvas.addEventListener("pointermove", track);
+  canvas.addEventListener("pointerdown", e => { track(e); wave(e.clientX, e.clientY); });
+  canvas.addEventListener("pointerup", e => { if (e.pointerType !== "mouse") pointer.on = false; });
+  canvas.addEventListener("pointerleave", () => pointer.on = false);
+  canvas.addEventListener("pointercancel", () => pointer.on = false);
+
+  $("shatter").onclick = toggleShatter;
+  $("wave").onclick = () => wave(0, H / 2);
+  $("size").oninput = () => build(false);
+
+  let timer;
+  addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(() => build(false), 150); });
+
+  last = performance.now();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- Start when the picture and font are ready ---------- */
+photo.onload = async () => {
+  // Wait up to 2.5 seconds for the font, then carry on with Georgia
+  const font = document.fonts.load('100px "Yeseva One"', NAME).catch(() => {});
+  await Promise.race([font, new Promise(done => setTimeout(done, 2500))]);
+  start();
+};
+photo.onerror = () => {
+  $("picSlot").textContent = `Could not load "${IMAGE}". Check that it is next to index.html and that the name matches exactly.`;
+};
+photo.src = IMAGE;
+</script>
+</body>
+</html>
